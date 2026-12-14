@@ -1,12 +1,15 @@
+import json
 from pathlib import Path
 
 import pytest
 import yaml
+from openai.types.responses import Response, ResponseFunctionToolCall
 
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.environments.local import LocalEnvironment
 from minisweagent.exceptions import FormatError
 from minisweagent.models import GLOBAL_MODEL_STATS
+from minisweagent.models.litellm_response_model import LitellmResponseModel
 from minisweagent.models.test_models import (
     DeterministicModel,
     DeterministicResponseAPIToolcallModel,
@@ -476,6 +479,39 @@ class _FlakyToolcallModel(DeterministicToolcallModel):
                 }
             )
         return output
+
+
+@pytest.mark.parametrize("command", [123, "", " \t\n"])
+def test_responses_api_rejects_malformed_commands_before_execution(command, toolcall_config, tmp_path):
+    valid_call = ResponseFunctionToolCall(
+        type="function_call", name="bash", call_id="valid", arguments=json.dumps({"command": "  touch executed  "})
+    )
+    invalid_call = ResponseFunctionToolCall(
+        type="function_call", name="bash", call_id="invalid", arguments=json.dumps({"command": command})
+    )
+    responses = iter(
+        [
+            Response.model_construct(output=[valid_call, invalid_call]),
+            Response.model_construct(output=[valid_call]),
+        ]
+    )
+
+    class ScriptedResponseModel(LitellmResponseModel):
+        def _query(self, messages, **kwargs):
+            return next(responses)
+
+    model = ScriptedResponseModel(model_name="test/model", cost_tracking="ignore_errors")
+    agent = DefaultAgent(model, LocalEnvironment(cwd=str(tmp_path)), **toolcall_config)
+
+    with pytest.raises(FormatError) as exc:
+        agent.step()
+    assert "non-empty string" in exc.value.messages[0]["content"][0]["text"]
+    assert not (tmp_path / "executed").exists()
+
+    observations = agent.step()
+    assert observations[0]["call_id"] == "valid"
+    assert observations[0]["extra"]["returncode"] == 0
+    assert (tmp_path / "executed").exists()
 
 
 def test_repeated_format_errors_terminate_cleanly(toolcall_config):
